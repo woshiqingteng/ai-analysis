@@ -315,6 +315,41 @@ open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
 
 > 该补丁只消除闪退，不修复 Mono 的“显示不全”；需要正常 GUI 时仍建议 Wine/Windows。
 
+### 7.5 原生 Linux“显示不全”的真正根因：屏幕宽度
+
+同一个 patched ELF（`a4827587...`，Mono 6.13）在 **Ubuntu 24.04 + 2558×1278** 上显示正常，在 **Ubuntu 26.04 + 1920×1080** 上显示不全（各 dock 面板内容停在左上角 ~197×77，其余大面积空底）。
+
+**实测对比**（26.04，同一份 58 KB 的 Zephyr PSF）：
+
+| 显示尺寸 | 结果 |
+|---|---|
+| 1920×1080 | 截断：Trace View 只有图例条、CPU 图只有 Y 轴小块、Signal Plot 只有缩放按钮 |
+| 2558×1278 | **完整**：Trace View 出现 Actor/Event Field 与 `Actor Ready: ...` 注释、CPU 柱状图铺满、Signal Plot 面板完整 |
+| 2558×1278 + FreeRTOS demo | **完整**：CPU 柱状图、任务泳道全部铺满 |
+
+**根因**：该版本的 Mono/WinForms 布局需要足够宽的窗口；1920 宽时 dock 内容保持设计尺寸（~197×77），2558 宽时才会铺满。与字体（`fc-match` 为 Liberation 还是 Noto/Cantarell）、`/hostdrive` 权限、`MONO_CFG_DIR`、项目 layout、窗口管理器均无关；这些都逐一排除过，只有分辨率改变有效。
+
+**修复**：
+
+1. 用 **2558×1278 的虚拟显示**跑原生版（例如 `Xvfb :202 -screen 0 2558x1278x24`），再用 `x11vnc` 暴露到 localhost，通过 SSH 隧道访问：
+   ```bash
+   Xvfb :202 -screen 0 2558x1278x24 &
+   DISPLAY=:202 /opt/percepio/tracealyzer/launch-tz.sh <trace.psf> &
+   x11vnc -display :202 -localhost -forever -shared -rfbport 5902 -nopw &
+   # 本地: ssh -L 5902:localhost:5902 qingteng@192.168.2.20，然后 VNC 连 localhost:5902
+   ```
+   部署里提供了 `~/run-tz-2558-vnc.sh [trace.psf]` 一键启动。
+
+2. 或者在虚拟机/显示设置里把分辨率调到 **2558×1278**（24.04 那台就是该分辨率）。
+
+3. **首次切到 2558 时删掉旧的 `autosave*.tz.layout`**：如果之前在 1920 或实验补丁下保存过布局，可能保存成“空/小布局”；删除后让 app 在 2558 下生成新默认布局。
+
+4. `launch-tz.sh` 不再设置 `MONO_CFG_DIR=~/.mono`/`MONO_REGISTRY_PATH`（`/hostdrive/Build/mono` 已改为用户可写），避免空 Mono 配置；J-Link 库路径保留 `/opt/SEGGER/JLink`。
+
+5. `ViewBase_Resize` 的 1 字节 `ret` 补丁保留，解决 Live Stream 除零闪退；在 2558 下实测 `[Stream] Connected → LiveConnected` 不再崩溃。若 target 没有在推流，Live Stream 可能显示 `0 B/0 events`，需要 Reset/Run 目标或检查 `START_FROM_HOST`。
+
+> 中间实验过“把两处 `div` 改成直接 `bgt`”的补丁；它避免了除零，但在 1920 下会把视图恢复成空布局，已放弃，保留 `ret` 方案。
+
 ## 8. 经验总结
 
 - .NET 应用先判断是否混淆：`DotfuscatorAttribute` + 类型名形如 `a0`/`av0` 即 Dotfuscator，用 de4dot 脱壳最省事。
@@ -329,6 +364,7 @@ open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
 - Wine 查询可用内存返回 0，触发应用「Trace Size Warning（0 B available）」模态框；补丁可用内存 getter（`GEventArgs42.method_10()`）恒返大值即可跳过。
 - 首次运行除许可外还有 EULA / 欢迎页 / 匿名统计对话框：EULA 由 `content/EULA.txt` 复制为 `ThisEULAHasBeenAccepted.txt` 越过；欢迎页/统计由 `globalSettings.xml`（`ShowWelcomeScreenOnStartup=false`、`SendAnonymousFeedback=false`）越过。
 - Mono 下 `ViewBase_Resize` 在视图高度被压成 0 时会 `DivideByZeroException`（`LiveConnected` 时闪退）；用 1 字节 `ret` 原地补丁最稳，Cecil 全量重写为保持元数据不变反而会让内置文档生成器卡住。
+- 原生 Mono 版“显示不全”的根因是**窗口宽度不足**：同一个 ELF 在 2558×1278 下完整、1920×1080 下截断；先检查分辨率/窗口宽度，不要先改字体、权限或布局。
 
 ## 9. 备注
 
