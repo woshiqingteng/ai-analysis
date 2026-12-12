@@ -331,16 +331,11 @@ open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
 
 **修复**：
 
-1. 用 **2558×1278 的虚拟显示**跑原生版（例如 `Xvfb :202 -screen 0 2558x1278x24`），再用 `x11vnc` 暴露到 localhost，通过 SSH 隧道访问：
-   ```bash
-   Xvfb :202 -screen 0 2558x1278x24 &
-   DISPLAY=:202 /opt/percepio/tracealyzer/launch-tz.sh <trace.psf> &
-   x11vnc -display :202 -localhost -forever -shared -rfbport 5902 -nopw &
-   # 本地: ssh -L 5902:localhost:5902 qingteng@192.168.2.20，然后 VNC 连 localhost:5902
-   ```
-   部署里提供了 `~/run-tz-2558-vnc.sh [trace.psf]` 一键启动。
+2. **把运行 Tracealyzer 的显示分辨率设为 2558×1278**（24.04 的 `Virtual-1` 就是该分辨率）。在虚拟机/远程控制台/显示设置里改（VMware / VirtualBox / Proxmox 的显示器设置，或对真实 DRM 输出用 `xrandr`）。这是无 VNC 的完整方案。
+   - 26.04 的 GNOME Wayland 下，`xrandr` 看到的是 Xwayland 的 `Meta-0`，通常无法新增 2558 模式；必须在 VM/显示器设置里改，而不是在 guest `xrandr` 里加。
+   - 如果只能用 1920×1080，原生版会截断；用户明确不要 VNC，此时应改 VM/显示器分辨率，或改用 Windows/Wine 的 GUI。
 
-2. 或者在虚拟机/显示设置里把分辨率调到 **2558×1278**（24.04 那台就是该分辨率）。
+   也可以在 **2558×1278 的 Xvfb** 上跑（`Xvfb :202 -screen 0 2558x1278x24`），但需要一种远程显示方式；用户明确不要 VNC，因此优先改 VM/显示器分辨率。VNC 相关组件（x11vnc、启动脚本）已移除。
 
 3. **首次切到 2558 时删掉旧的 `autosave*.tz.layout`**：如果之前在 1920 或实验补丁下保存过布局，可能保存成“空/小布局”；删除后让 app 在 2558 下生成新默认布局。
 
