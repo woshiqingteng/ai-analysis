@@ -6,7 +6,7 @@
 |---|---|
 | 软件 | Percepio Tracealyzer |
 | 版本 | 4.12.0.13376 |
-| 运行时 | .NET Framework 4.8（WinForms）；Linux 为 standalone Mono（mkbundle） |
+| 运行时 | .NET Framework 4.8（WinForms）；Linux standalone 版内嵌 Mono（mkbundle）；可用 Wine + 真 .NET 4.8 获得与 Windows 一致的渲染（见 7.3） |
 | 许可库 | LicenseSpring SDK v7.26.1（`LicenseSpring.dll`，强命名） |
 | 混淆器 | Dotfuscator（类型名混淆 + 控制流扁平化） |
 | 许可形态 | 在线激活 → 节点锁定 `License.xml` / 浮动 `LMConfig.xml`，另遗留旧版 `bil.lic` 节点许可 |
@@ -204,7 +204,78 @@ Linux 版运行在 Mono（非 Windows .NET Framework），主界面存在布局/
 - 安装缺失的 GTK2（`libgtk2.0-0t64`），消除 `Gtk not found` 回退配色。
 - fontconfig 将 `Segoe UI`/`Microsoft Sans Serif` 映射到 `Liberation Sans`，消除文字硬切截断。
 
-**结论**：启动欢迎界面已彻底去除，trace 数据能正确加载，但自绘大画布在 Mono 下仍空白。核心缺陷需改应用自绘控件的布局/绘制代码才能根治（超出许可绕过范畴），**Windows 下渲染完全正常**。故 Linux 版建议用于无 GUI 的分析/验证场景，GUI 使用 Windows。
+**排查结论（实测多种 IL 补丁均无效）**：尝试过 ①关闭 DPS 高 DPI / 各 DockPanel 补丁开关（`DPS_EnableHighDpi` 等，截图仅标签抗锯齿变化）；②在 `DockPane.SetContentBounds` 设置 `Form.Bounds` 后追加 `Form.PerformLayout()`（含递归遍历子控件）；③显式对 `Dock=Fill` 子控件设 `Bounds = 父.ClientRectangle`。前两者截图**逐字节不变**（Mono 的 `PerformLayout` 不向 SplitContainer / TableLayoutPanel 子级传播）；第三者会刷掉部分 UI。应用自带的 "layout reset timer"（`by.Size` ±1px 抖动）同样救不回。属 Mono WinForms 根性缺陷，IL 层无法根治。
+
+### 7.3 用 Wine + 真 .NET Framework 4.8 修复渲染
+
+既然 Mono 版自绘控件布局无解，改用 **Wine 运行 Windows 版**（与 Linux 版是同一套 .NET 程序集），配微软真 .NET Framework 4.8 —— 渲染与 Windows 完全一致，彻底解决「显示不全」。
+
+#### 7.3.1 环境（Ubuntu 26.04 实测）
+
+新版 Wine（10.x）为 **new wow64 模式，不支持 `WINEARCH=win32`**（无 `wine32` 可执行文件），只能用 win64 前缀；PE32/AnyCPU 的 Tracealyzer 会经 WoW64 以 32 位运行。
+
+```bash
+sudo apt-get install -y wine64 winetricks cabextract winbind
+# 关键：wineserver 不在 /usr/bin，winetricks 需要它
+export PATH="/usr/lib/x86_64-linux-gnu/wine:$PATH"
+export WINEPREFIX=$HOME/.wine-tz64 WINEDEBUG=-all
+export DISPLAY=:0                 # wineboot/winetricks 需要 X 显示（可用 Xvfb）
+wineboot --init                   # 初始化 win64 前缀
+winetricks -q dotnet48            # 安装 .NET 4.8；成功标志：注册表 Release >= 528040
+```
+
+#### 7.3.2 部署与首启绕过
+
+把脱壳+许可补丁的 **Windows 版**程序集（`Tracealyzer.exe`、`Tracealyzer.Application.dll` 等，与 6.1 相同）放到 `~/tool/percepio/tracealyzer-win`。首次运行时还有两道非许可弹窗需要绕过：
+
+```bash
+APP=$HOME/tool/percepio/tracealyzer-win
+CFG=$WINEPREFIX/drive_c/users/$USER/AppData/Roaming/"Tracealyzer Data"
+mkdir -p "$CFG"
+# EULA：应用逐行比对 content/EULA.txt 与该文件
+cp "$APP/content/EULA.txt" "$CFG/ThisEULAHasBeenAccepted.txt"
+# 欢迎页/匿名统计：写入 globalSettings.xml（ShowWelcomeScreenOnStartup=false、SendAnonymousFeedback=false）
+```
+
+#### 7.3.3 Wine 内存怪癖补丁（重要）
+
+Wine 下可用内存查询返回 **0 B**，导致每次加载 trace 都弹 `Trace Size Warning — there is currently 0 B available. Continue loading?` 模态框。其判定为 `available >= estimated + 100 MB` 则跳过。补丁 `GEventArgs42.method_10()`（可用内存 getter）恒返回 16 GiB 即可：
+
+```csharp
+// Mono.Cecil：定位 Tracealyzer.Application.dll → 类型 GEventArgs42 → 无参 Int64 方法 method_10
+ldc.i8 17179869184; ret
+```
+
+> 该方法仅用于此警告与内存估算显示，改小不影响加载逻辑。
+
+#### 7.3.4 启动
+
+```bash
+cd ~/tool/percepio/tracealyzer-win
+wine Tracealyzer.exe FreeRTOS/demo_freertos.psf
+```
+
+随部署提供 `run-wine.sh`：自动设置 `WINEPREFIX`/`DISPLAY`、补齐 EULA 与首启配置、`exec wine Tracealyzer.exe "$@"`。
+
+#### 7.3.5 验证（Xvfb 1920×1080，截图逐像素统计）
+
+| 目标 | 事件数 | 结果 |
+|---|---|---|
+| FreeRTOS | 1396012 | 面板内容铺满 93–98%，纵向时间轴 0→90 ms、7 任务列头、CPU 迷你条，CPU 堆叠柱状图覆盖 100% 图表宽 |
+| Zephyr | 334668 | 面板铺满，7 条彩色泳道 + 时间轴 500–600 ms，CPU 柱状图完整 |
+| BareMetal | 1155 | 面板铺满，**事件级注释气泡**（`xTaskCreate(...)`、`Gun state TRANSITION TO ...`）+ 曲线正常 |
+
+对照 Mono 版：所有面板内容外接框 **100%×100%**（不再是左上角小矩形），无黑块/乱码/错位。→ **「显示不全」已彻底修复。**
+
+#### 7.3.6 代价与探针限制
+
+- 需 wine + .NET 4.8（约 1 GB）与 win64 前缀；GUI 需 X（Xvfb/VNC/远程桌面）。
+- **硬件探针直连不可用**：Wine 不加载 Windows 内核 USB 驱动，J-Link RTT（依赖 `JLinkARM.dll`+USB 驱动）无法直连。实时抓取建议：
+  - 用**原生 Linux 版**（`libjlinkarm.so` 直连 USB J-Link，但其 GUI 有 7.2 的缺陷）；
+  - 或探针跑 Linux 原生 **GDB server**（J-Link→`JLinkGDBServer`、CMSIS-DAP→`OpenOCD`/`pyOCD`），Wine 版经 **GDB(TCP)** 连接 —— 兼顾 GUI 与探针；
+  - 目标板支持 TCP/UDP 推流时，Wine 版可直接接收，无需探针。
+
+> 小瑕疵（不影响结论）：图表 X 轴最右刻度被绘图框裁成 `10.`；Zephyr demo 无 User Event 通道故 Signal Plot 为空。
 
 ## 8. 经验总结
 
@@ -215,6 +286,10 @@ Linux 版运行在 Mono（非 Windows .NET Framework），主界面存在布局/
 - 用 Mono.Cecil 写程序集报 `Failed to resolve assembly` 时，需在 `ReaderParameters` 挂 `DefaultAssemblyResolver` 并 `AddSearchDirectory` 指向依赖目录。
 - 用 Mono.Cecil 注入 IL 引用外部方法时，**勿用 .NET 反射获取 `MethodInfo`**（会绑定到宿主运行时如 `System.Private.CoreLib`，导致目标 .NET Framework 程序集加载失败）；应手工构造指向目标框架（mscorlib 4.0）的 `MethodReference`。
 - `ILProcessor.InsertBefore(target, x)` 把 x 插到 target 紧邻之前，连续插入应**正序**遍历指令列表（逆序会颠倒指令顺序）。
+- Wine 10（Ubuntu 26.04）为 new wow64 模式：**不支持 `WINEARCH=win32`**，只有 win64 前缀；PE32/AnyCPU 程序经 WoW64 以 32 位跑。
+- Debian/Ubuntu 的 wine 把 `wineserver` 放在 `/usr/lib/x86_64-linux-gnu/wine/`（不在 PATH），`winetricks` 会报 `wineserver not found`，需把该目录加入 `PATH`。
+- Wine 查询可用内存返回 0，触发应用「Trace Size Warning（0 B available）」模态框；补丁可用内存 getter（`GEventArgs42.method_10()`）恒返大值即可跳过。
+- 首次运行除许可外还有 EULA / 欢迎页 / 匿名统计对话框：EULA 由 `content/EULA.txt` 复制为 `ThisEULAHasBeenAccepted.txt` 越过；欢迎页/统计由 `globalSettings.xml`（`ShowWelcomeScreenOnStartup=false`、`SendAnonymousFeedback=false`）越过。
 
 ## 9. 备注
 
