@@ -331,11 +331,13 @@ open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
 
 **修复**：
 
-2. **把运行 Tracealyzer 的显示分辨率设为 2558×1278**（24.04 的 `Virtual-1` 就是该分辨率）。在虚拟机/远程控制台/显示设置里改（VMware / VirtualBox / Proxmox 的显示器设置，或对真实 DRM 输出用 `xrandr`）。这是无 VNC 的完整方案。
-   - 26.04 的 GNOME Wayland 下，`xrandr` 看到的是 Xwayland 的 `Meta-0`，通常无法新增 2558 模式；必须在 VM/显示器设置里改，而不是在 guest `xrandr` 里加。
-   - 如果只能用 1920×1080，原生版会截断；用户明确不要 VNC，此时应改 VM/显示器分辨率，或改用 Windows/Wine 的 GUI。
+2. **把显示分辨率设为 2558×1278**：
+   - 24.04 的 `Virtual-1` 就是 2558×1278。
+   - 26.04 当前通过 **GNOME Remote Desktop（RDP，3389）** 访问；在 RDP 客户端把分辨率设为 **2558×1278**（Windows `mstsc` → 显示 → 自定义，或 `.rdp` 文件里 `desktopwidth:i:2558` / `desktopheight:i:1278`），重连后 headless 的 `Meta-0` 会变成 2558，app 即完整。
+   - 26.04 guest 里 `xrandr` 看到的 `Meta-0` 默认只有 1920，通常不能新增 2558 模式；不要用 VNC，改 RDP 客户端分辨率或 VM/显示器设置。
+   - 如果只能 1920×1080，原生版会截断；这是该版本的硬限制（同一 ELF 在 2558 下完整）。
 
-   也可以在 **2558×1278 的 Xvfb** 上跑（`Xvfb :202 -screen 0 2558x1278x24`），但需要一种远程显示方式；用户明确不要 VNC，因此优先改 VM/显示器分辨率。VNC 相关组件（x11vnc、启动脚本）已移除。
+   用户明确不要 VNC，因此 **x11vnc/相关脚本已移除**，只保留 RDP。
 
 3. **首次切到 2558 时删掉旧的 `autosave*.tz.layout`**：如果之前在 1920 或实验补丁下保存过布局，可能保存成“空/小布局”；删除后让 app 在 2558 下生成新默认布局。
 
