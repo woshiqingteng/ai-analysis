@@ -277,6 +277,44 @@ wine Tracealyzer.exe FreeRTOS/demo_freertos.psf
 
 > 小瑕疵（不影响结论）：图表 X 轴最右刻度被绘图框裁成 `10.`；Zephyr demo 无 User Event 通道故 Signal Plot 为空。
 
+### 7.4 原生 Linux 版 Live Stream 闪退（Mono 布局除零）
+
+原生版在 J-Link RTT 已连接（日志 `[Stream] Connected`、`LiveConnected`）后点击 `Start Session` 会直接闪退，日志为：
+
+```
+Unhandled Error in application: System.DivideByZeroException: Attempted to divide by zero.
+  at ViewBase.ViewBase_Resize (...)
+  at FilterTool.OnResize (...)
+```
+
+崩溃前有 `[Live Stream] View shrunk too much ... {Width=2, Height=0}`。源码 `ViewBase_Resize` 中：
+
+```csharp
+size = base.Size;
+...
+if (this.size_2.Width / size.Width <= 1) { ... }
+if (this.size_2.Height / size.Height <= 1) { ... }   // size.Height == 0 -> 除零
+```
+
+Mono 的 DockPanel 布局把视图压到 0 高度，触发除零；与 J-Link/许可无关。
+
+**修复（1 字节原地补丁）**：把 `ViewBase_Resize` 方法体第一条 IL 指令（`ldc.i4 1214251013`，文件偏移 `0x4EA30`）改成 `ret`（`0x2A`），使 `ViewBase_Resize` 直接返回，不再执行 “View shrunk too much” 的恢复逻辑：
+
+```python
+data = bytearray(open("Tracealyzer.Application.dll", "rb").read())
+off = data.find(bytes.fromhex("2005006048FE0E0300"))  # 唯一的 ViewBase_Resize IL 开头
+assert off >= 0 and data[off] == 0x20
+data[off] = 0x2A  # ret
+open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
+# 再用 patch_elf.py 覆盖 ELF 内嵌程序集
+```
+
+> 不要用 Mono.Cecil 重写整个程序集：Cecil 会改变 MVID/元数据，原生版内置的文档生成器会卡在 `Adding feature 'CoreFeatures.Streaming'`；1 字节原地补丁保留原元数据，日志仍是 `Same build as last time, not re-generating documentation`。
+
+**验证**（原生版 + J-Link RTT + Xvfb）：`[Stream] Connected` → `LiveConnected` → `Session started`；10 秒累计 91.8 KB / 6368 events / 606 events/s，CPU Load 曲线正常；日志 `DivideByZero` 次数为 0。仍会有一条非致命的 `WARNING: Problem changing contents: NullReferenceException`（来自 Mono/DPS 停靠布局），不影响采集。
+
+> 该补丁只消除闪退，不修复 Mono 的“显示不全”；需要正常 GUI 时仍建议 Wine/Windows。
+
 ## 8. 经验总结
 
 - .NET 应用先判断是否混淆：`DotfuscatorAttribute` + 类型名形如 `a0`/`av0` 即 Dotfuscator，用 de4dot 脱壳最省事。
@@ -290,6 +328,7 @@ wine Tracealyzer.exe FreeRTOS/demo_freertos.psf
 - Debian/Ubuntu 的 wine 把 `wineserver` 放在 `/usr/lib/x86_64-linux-gnu/wine/`（不在 PATH），`winetricks` 会报 `wineserver not found`，需把该目录加入 `PATH`。
 - Wine 查询可用内存返回 0，触发应用「Trace Size Warning（0 B available）」模态框；补丁可用内存 getter（`GEventArgs42.method_10()`）恒返大值即可跳过。
 - 首次运行除许可外还有 EULA / 欢迎页 / 匿名统计对话框：EULA 由 `content/EULA.txt` 复制为 `ThisEULAHasBeenAccepted.txt` 越过；欢迎页/统计由 `globalSettings.xml`（`ShowWelcomeScreenOnStartup=false`、`SendAnonymousFeedback=false`）越过。
+- Mono 下 `ViewBase_Resize` 在视图高度被压成 0 时会 `DivideByZeroException`（`LiveConnected` 时闪退）；用 1 字节 `ret` 原地补丁最稳，Cecil 全量重写为保持元数据不变反而会让内置文档生成器卡住。
 
 ## 9. 备注
 
