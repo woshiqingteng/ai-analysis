@@ -1,0 +1,222 @@
+# Percepio Tracealyzer 4 许可激活去除（逆向分析笔记）
+
+## 1. 目标概况
+
+| 项目 | 值 |
+|---|---|
+| 软件 | Percepio Tracealyzer |
+| 版本 | 4.12.0.13376 |
+| 运行时 | .NET Framework 4.8（WinForms）；Linux 为 standalone Mono（mkbundle） |
+| 许可库 | LicenseSpring SDK v7.26.1（`LicenseSpring.dll`，强命名） |
+| 混淆器 | Dotfuscator（类型名混淆 + 控制流扁平化） |
+| 许可形态 | 在线激活 → 节点锁定 `License.xml` / 浮动 `LMConfig.xml`，另遗留旧版 `bil.lic` 节点许可 |
+
+许可逻辑集中在两个程序集：
+
+- `Tracealyzer.exe`（约 294 KB）：程序入口 `Main`、许可管理器、LicenseSpring 封装、激活窗体（`ActivateProductForm`、`WelcomeDialog` 等）。
+- `Tracealyzer.Application.dll`（约 9.8 MB）：主界面与分析功能，`Tracealyzer.Licensing` 命名空间与功能开关（`GClass84`）。
+
+## 2. 许可机制
+
+### 2.1 启动流程
+
+```
+Main (exe)
+  └─ GClass1020.smethod_2(args)            构造许可管理器（读取旧版 bil.lic 判定版本）
+  └─ GClass118.method_274(args)            真正的主启动（Application.dll，混淆控制流）
+       ├─ method_319().imethod_7()         许可标志 1（bool_6 = !File.Exists("nef.bin")）
+       ├─ method_319().imethod_17()        许可标志 2（bool_3 = "已激活"）
+       ├─ method_19().method_14(feature)   功能检查（GClass84 的 feature HashSet）
+       └─ 全部通过 → 主窗口；否则 → "License error" 对话框并退出
+```
+
+`method_274` 被 Dotfuscator 控制流扁平化（一个 `switch` 分发约 128 个状态块），状态值由 `ldc.i4 CONST` 低 16 位得到，需 IL 级分析还原真实分支。
+
+### 2.2 关键类型与字段
+
+| 脱壳后名称 | 位置 | 含义 |
+|---|---|---|
+| `GClass1019` / `GClass1020` | exe | 许可管理器（实现接口 `GInterface52`） |
+| `GClass1028` | exe | LicenseSpring SDK 封装（`CurrentLicense`、`IsValid`、`IsTrial`） |
+| `GClass1019.imethod_17()` | exe | 返回 `bool_3`（"已激活"标志） |
+| `GClass1020.imethod_7()` | exe | 返回 `bool_6`（许可标志，`nef.bin` 不存在时为 true） |
+| `GClass84.method_14(GClass677)` | Application.dll | 返回 `hashSet_0.Contains(feature)`（功能/版本开关） |
+| `Class1859.byte_0` | exe | 硬编码 RSA 公钥（旧版 `License.xml` 签名校验） |
+
+版本 / 产品 GUID：
+
+| 版本 | GUID |
+|---|---|
+| Free / Standard / Academic / Evaluation | `{07DA2EBE-...}` / `{050C587E-...}` / `{20478608-...}` / `{F5780CA8-...}` |
+| Tracealyzer 产品码 | `{CCC61B47-F14E-4D71-80B3-D3DCA2E62271}` |
+| LicenseSpring 产品码 | `b8df640c-fa36-4a10-a601-1dbbc09cbc3f`（API key 明文内嵌于 `GClass1028.method_0`） |
+
+## 3. 破解思路
+
+4.12 已升级 LicenseSpring v7（带签名校验），旧教程「改 License.xml 的 edition GUID」不可行。本版本改用纯 IL 补丁绕过：
+
+- **许可门禁**：`method_274` 检查 `imethod_17()` / `imethod_7()` / `GClass84.method_14(feature)`。
+- **功能开关**：所有「Profile / View / 组件」级功能统一走 `GClass84.method_14(feature)`。
+
+只需让这几个判定恒为「已许可 + 全部功能可用」，即可无许可文件启动且解锁全部功能（无需伪造签名许可文件，RSA 私钥不可得）。
+
+## 4. 补丁点
+
+对脱壳后的程序集做 IL 修改（返回值型方法改为 `ldc.i4.1; ret`，void 方法改为 `nop; ret`）：
+
+| 程序集 | 方法 | 修改 |
+|---|---|---|
+| Tracealyzer.exe | `GClass1019.imethod_17()` | 恒返回 `true`（已激活） |
+| Tracealyzer.exe | `GClass1020.imethod_7()` | 恒返回 `true` |
+| Tracealyzer.exe | `GClass1020.vmethod_4()` | 恒返回 `true`（兜底：旧版许可路径） |
+| Tracealyzer.exe | `GClass1019.vmethod_4()` | 恒返回 `true`（兜底） |
+| Tracealyzer.exe | `GClass1020.vmethod_7()` | 置空（兜底：不弹激活窗、不退出） |
+| Tracealyzer.exe | `GClass1019.vmethod_7()` | 置空（兜底） |
+| Tracealyzer.Application.dll | `GClass84.method_14(GClass677)` | 恒返回 `true`（解锁全部功能） |
+| Tracealyzer.Application.dll | `GClass118/Class221.method_3()` | 恒返回 `6`（`DialogResult.Yes`，跳过 SplashDialog） |
+
+> `imethod_8/9/10` 本身恒返回 `true`，`imethod_20` 恒返回 `false`，无需修改。
+
+**启动欢迎界面（共三处）**：
+
+| 界面 | 类型 | 处理 |
+|---|---|---|
+| `SplashDialog`（"Welcome to Percepio Tracealyzer / free event tracing tool / OK"） | 模态弹窗（`Class221.method_3()` → `ShowDialog`，OK 按钮 `DialogResult=Yes(6)`，调用方检查 `!= 6` 则退出） | 补丁 `method_3` 恒返回 6，跳过 |
+| `WelcomeScreen`（主窗口内 "Welcome to Tracealyzer" 标签页） | 停靠文档页 | 设置 `ShowWelcomeScreenOnStartup=false` |
+| `WelcomeDialog`（"No license was found / Activate License" 许可向导） | 模态弹窗（`vmethod_7`） | 已由 `vmethod_7` 置空补丁覆盖 |
+
+## 5. 工具
+
+- **de4dot**（ViRb3/de4dot-cex 或原版 3.1）：Dotfuscator 脱壳（重命名 + 控制流去扁平化）。
+- **dnSpyEx**（`dnSpy.Console.exe`）：反编译为 C# / IL，定位逻辑。
+- **Mono.Cecil**（0.11.x，netstandard2.0）：脚本化修改 IL 并写回。
+- PowerShell 7（`pwsh`）加载 Mono.Cecil 执行补丁；Python 3 执行 ELF 补丁脚本。
+
+## 6. 可复现破解流程
+
+### 6.1 Windows 版
+
+1. 备份 `Tracealyzer.exe` + 全部 `Tracealyzer.*.dll` + `LicenseSpring.dll`。
+2. `de4dot -r <目录> -ro <输出目录> --asm-path <原目录>` 脱壳全部 Tracealyzer 程序集。
+3. dnSpy 定位门禁方法（字符串常量在混淆前后不变，可作锚点）。
+4. Mono.Cecil 脚本按方法名改 IL（见第 4 节补丁点），写回脱壳后的 `Tracealyzer.exe` / `Tracealyzer.Application.dll`。
+5. 用脱壳+补丁后的程序集替换原文件，**保留原始强命名的 `LicenseSpring.dll`**（被 de4dot 改写会移除签名，启动即 FatalError，退出码 `0x80131623`）。
+
+### 6.2 Linux 版（standalone / mkbundle）
+
+Linux deb 内主程序 `/opt/percepio/tracealyzer/Tracealyzer` 是约 95 MB 原生 ELF，用 Mono `mkbundle` 把 Mono 运行时 + 全部 .NET 程序集内嵌（Percepio 文档的 "standalone package with Mono integrated"）。
+
+#### 6.2.1 原理：内嵌程序集
+
+ELF 内嵌的程序集与 Windows 版**完全相同**（SHA-256 一致），运行时**加载内嵌程序集而非文件系统 `.dll`**（替换文件系统 `.dll` 后行为不变，报错栈仍显示混淆方法名 `avl.a`/`a3.a` 而非脱壳后名；文件系统 `.dll` 只是打包遗留）。
+
+内嵌 bundle 目录条目格式：
+
+```
+"assembly:NAME\0" 或 "config:NAME\0"
++ uint64 数据在 ELF 中的偏移
++ uint32 数据大小
++ uint32 名称长度/对齐字段
+```
+
+程序集数据（.NET PE，`MZ` 头）存放在 offset 处。用正则 `(assembly|config):([A-Za-z0-9_.\-]+)\x00` 定位全部条目。
+
+#### 6.2.2 解包 deb
+
+```bash
+ar x tracealyzer_4.12.0_amd64.deb          # → debian-binary, control.tar.zst, data.tar.zst
+zstd -d data.tar.zst -o data.tar
+tar xf data.tar                             # → opt/percepio/tracealyzer/...
+```
+
+#### 6.2.3 脱壳 + 补丁
+
+与 Windows 版相同：从 ELF 提取的 32 个内嵌程序集经 de4dot 脱壳，再用 Mono.Cecil 按第 4 节补丁点打补丁，得到 `tz_linux_patch/`（32 个脱壳+补丁程序集，**不含 `LicenseSpring.dll`**）。
+
+#### 6.2.4 覆盖内嵌程序集（patch_elf.py）
+
+解析 ELF 的 bundle 目录，把补丁后的程序集字节**原地覆盖**到 offset，其余补 0（脱壳版均 ≤ 原始大小，不破坏 ELF 布局）：
+
+```bash
+python patch_elf.py <原始ELF> <补丁目录> <输出ELF>
+# replaced 32 assemblies
+```
+
+脚本跳过 `LicenseSpring.dll`（保持原始强命名），输出为约 95 MB 的补丁后 ELF。
+
+> Linux 版不含 `Tracealyzer.RTX5.dll` / `Tracealyzer.Targets.RTX5.dll` / `TracealyzerMonitor.exe` 内嵌条目，脱壳版也不引用，无需处理。
+
+#### 6.2.5 部署与启动脚本修复
+
+```bash
+# 服务器上重新安装原始 deb（直接 dpkg -i 即可覆盖重装）
+sudo dpkg -i tracealyzer_4.12.0_amd64.deb
+# 覆盖补丁后 ELF + 修复版 launch-tz.sh
+sudo cp Tracealyzer.patched /opt/percepio/tracealyzer/Tracealyzer
+sudo chmod +x /opt/percepio/tracealyzer/Tracealyzer
+```
+
+`launch-tz.sh` 需修复 standalone Mono 的 registry 路径——原始 machine registry 路径硬编码为构建机路径 `/hostdrive/Build/mono/...`，运行时不可写会导致主窗口 DockPanel 构造抛 `SecurityException`。在脚本中重定向到用户可写目录：
+
+```sh
+export MONO_CFG_DIR="$HOME/.mono"
+export MONO_REGISTRY_PATH="$HOME/.mono/registry"
+mkdir -p "$HOME/.mono/etc/mono/registry"
+```
+
+> 该问题与补丁无关：原始未破解版停在激活窗不会走到主窗口构造，故未暴露；破解通过激活后才触发。
+
+#### 6.2.6 验证
+
+headless 下用 `Xvfb` 启动，检查程序日志状态机：
+
+```bash
+Xvfb :99 -screen 0 1920x1080x24 -dpi 96 &
+DISPLAY=:99 /opt/percepio/tracealyzer/launch-tz.sh /opt/percepio/tracealyzer/FreeRTOS/demo_freertos.psf
+grep -a "Trace load finished" ~/.config/"Tracealyzer Data"/log/CurrentLog.*.txt
+```
+
+验证标准：日志出现 `Trace load finished (took ... seconds to load N events)` 且状态机到达 `TraceLoadedEnded`，即证明许可门禁已绕过、trace 数据完整加载。
+
+| 目标 | demo 文件 | 事件数 | 状态 |
+|---|---|---|---|
+| FreeRTOS | `FreeRTOS/demo_freertos.psf` | 1396012 | `TraceLoadedEnded` ✅ |
+| Zephyr | `Zephyr/demo_zephyr.psf` | 334668 | `TraceLoadedEnded` ✅ |
+| BareMetal | `BareMetal/demo_baremetal.psf` | 1155 | `TraceLoadedEnded` ✅ |
+
+Windows 版同样验证：FreeRTOS 加载 1396012 事件，Trace View 显示 `IDLE`/`(startup)`/`TzCtrl`/`HMI`/`Control`/`Motor` 真实 actor 名。两端补丁程序集完全相同，故补丁对全部目标均有效。
+
+## 7. Linux 版已知问题（非破解引入）
+
+### 7.1 RTX5 打包缺陷
+
+deb 只打包 `Tracealyzer.RTX5.dll.config`，**未打包 `Tracealyzer.RTX5.dll`**（ELF 内嵌亦无），属 Percepio 打包缺陷。加载 RTX5 trace 时动态 `Assembly.Load` 失败，日志出现 `Dependency Tracealyzer.RTX5 ... not loaded`（非致命，不影响 FreeRTOS/Zephyr/BareMetal）。
+
+### 7.2 Mono 界面渲染限制
+
+Linux 版运行在 Mono（非 Windows .NET Framework），主界面存在布局/渲染缺陷，与补丁无关（补丁仅改布尔返回值，Windows 上同一补丁渲染完全正常）。
+
+**表现**：DockPanel 停靠窗格框架/标题条/分隔条尺寸正确，但窗格内部 `Dock=Fill` 自绘大画布（Trace View 时间线、CPU Load 图表）卡在左上角最小尺寸、未随父容器重算，主体大片空白（DockPanel 背景色 `#8E9BBD`）。
+
+**根因**：Mono WinForms + WeifenLuo DockPanel Suite 下，`DockContent` 内部自绘控件的 `ClientSize`/裁剪区域未随面板扩大；实测 `OnResize`/`SizeChanged` 等尺寸事件在 Mono 下根本不派发，控件尺寸停滞。这是 Mono 运行时局限，非缺字体/分辨率/破解所致。
+
+**已做的环境改善**（不解决核心缺陷）：
+- 安装缺失的 GTK2（`libgtk2.0-0t64`），消除 `Gtk not found` 回退配色。
+- fontconfig 将 `Segoe UI`/`Microsoft Sans Serif` 映射到 `Liberation Sans`，消除文字硬切截断。
+
+**结论**：启动欢迎界面已彻底去除，trace 数据能正确加载，但自绘大画布在 Mono 下仍空白。核心缺陷需改应用自绘控件的布局/绘制代码才能根治（超出许可绕过范畴），**Windows 下渲染完全正常**。故 Linux 版建议用于无 GUI 的分析/验证场景，GUI 使用 Windows。
+
+## 8. 经验总结
+
+- .NET 应用先判断是否混淆：`DotfuscatorAttribute` + 类型名形如 `a0`/`av0` 即 Dotfuscator，用 de4dot 脱壳最省事。
+- de4dot 会**重建元数据**，脱壳前后方法 Token/RID 不一致，不能用 RID 定位；但**字符串常量在混淆前后不变**，可作锚点。
+- Dotfuscator 控制流扁平化：`switch` 按状态分发，状态值 = `ldc.i4 CONST` 低 16 位；逐状态块解析 IL 才能还原真实分支。
+- 强命名程序集（`LicenseSpring.dll`）被 de4dot 改写会移除签名，启动即崩，须恢复原始强命名 DLL。
+- 用 Mono.Cecil 写程序集报 `Failed to resolve assembly` 时，需在 `ReaderParameters` 挂 `DefaultAssemblyResolver` 并 `AddSearchDirectory` 指向依赖目录。
+- 用 Mono.Cecil 注入 IL 引用外部方法时，**勿用 .NET 反射获取 `MethodInfo`**（会绑定到宿主运行时如 `System.Private.CoreLib`，导致目标 .NET Framework 程序集加载失败）；应手工构造指向目标框架（mscorlib 4.0）的 `MethodReference`。
+- `ILProcessor.InsertBefore(target, x)` 把 x 插到 target 紧邻之前，连续插入应**正序**遍历指令列表（逆序会颠倒指令顺序）。
+
+## 9. 备注
+
+- 本文仅记录逆向分析方法与补丁位置，不含任何破解成品。
+- 文中已去除与个人/环境相关的信息（主机名、账号、路径、IP 等）。
