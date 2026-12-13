@@ -6,7 +6,7 @@
 |---|---|
 | 软件 | Percepio Tracealyzer |
 | 版本 | 4.12.0.13376 |
-| 运行时 | .NET Framework 4.8（WinForms）；Linux standalone 版内嵌 Mono（mkbundle）；可用 Wine + 真 .NET 4.8 获得与 Windows 一致的渲染（见 7.3） |
+| 运行时 | .NET Framework 4.8（WinForms）；Linux standalone 版内嵌 Mono（mkbundle）；Mono 下需启用 Simple Docking（见 7.2） |
 | 许可库 | LicenseSpring SDK v7.26.1（`LicenseSpring.dll`，强命名） |
 | 混淆器 | Dotfuscator（类型名混淆 + 控制流扁平化） |
 | 许可形态 | 在线激活 → 节点锁定 `License.xml` / 浮动 `LMConfig.xml`，另遗留旧版 `bil.lic` 节点许可 |
@@ -149,22 +149,29 @@ python patch_elf.py <原始ELF> <补丁目录> <输出ELF>
 #### 6.2.5 部署与启动脚本修复
 
 ```bash
-# 服务器上重新安装原始 deb（直接 dpkg -i 即可覆盖重装）
+# 全新安装（先卸载，避免覆盖安装残留旧文件）
+sudo dpkg -r percepio-tracealyzer
+sudo rm -rf /opt/percepio/tracealyzer /opt/percepio
 sudo dpkg -i tracealyzer_4.12.0_amd64.deb
-# 覆盖补丁后 ELF + 修复版 launch-tz.sh
-sudo cp Tracealyzer.patched /opt/percepio/tracealyzer/Tracealyzer
-sudo chmod +x /opt/percepio/tracealyzer/Tracealyzer
+
+# 覆盖补丁后 ELF
+sudo install -m755 Tracealyzer.patched /opt/percepio/tracealyzer/Tracealyzer
 ```
 
-`launch-tz.sh` 需修复 standalone Mono 的 registry 路径——原始 machine registry 路径硬编码为构建机路径 `/hostdrive/Build/mono/...`，运行时不可写会导致主窗口 DockPanel 构造抛 `SecurityException`。在脚本中重定向到用户可写目录：
+`launch-tz.sh` 需修复 standalone Mono 的 **machine registry** 路径：打包机的 `machine.config` 位于 `/hostdrive/Build/mono/etc/mono`，Mono 由此推导出 MachineStore 为 `/hostdrive/Build/mono/etc/mono/registry`，普通用户不可写，主窗口构造 `DockPanel`/`DockContent` 时会抛 `SecurityException`。用 Mono 官方环境变量重定向即可，**不需要创建 `/hostdrive`**：
 
 ```sh
-export MONO_CFG_DIR="$HOME/.mono"
 export MONO_REGISTRY_PATH="$HOME/.mono/registry"
-mkdir -p "$HOME/.mono/etc/mono/registry"
+mkdir -p "$MONO_REGISTRY_PATH"
 ```
 
-> 该问题与补丁无关：原始未破解版停在激活窗不会走到主窗口构造，故未暴露；破解通过激活后才触发。
+原理（`Microsoft.Win32.UnixRegistryApi`）：
+
+- `UserStore` 固定为 `$HOME/.mono/registry`（`SpecialFolder.Personal`）；
+- `MachineStore` 优先取 `MONO_REGISTRY_PATH`，未设置时才由 `Environment.GetMachineConfigPath()` 推导出 `/hostdrive/.../registry`；
+- 重定向后 `LocalMachine`/`CurrentUser` 都落在用户目录下。
+
+> `launch-tz.sh` 不是 dpkg conffile，重装/升级 deb 会覆盖，需重新加这两行。该问题与补丁无关：原始未破解版停在激活窗不会走到主窗口构造，破解通过激活后才暴露。
 
 #### 6.2.6 验证
 
@@ -192,160 +199,48 @@ Windows 版同样验证：FreeRTOS 加载 1396012 事件，Trace View 显示 `ID
 
 deb 只打包 `Tracealyzer.RTX5.dll.config`，**未打包 `Tracealyzer.RTX5.dll`**（ELF 内嵌亦无），属 Percepio 打包缺陷。加载 RTX5 trace 时动态 `Assembly.Load` 失败，日志出现 `Dependency Tracealyzer.RTX5 ... not loaded`（非致命，不影响 FreeRTOS/Zephyr/BareMetal）。
 
-### 7.2 Mono 界面渲染限制
+### 7.2 Mono 界面渲染：必须启用 Simple Docking
 
-Linux 版运行在 Mono（非 Windows .NET Framework），主界面存在布局/渲染缺陷，与补丁无关（补丁仅改布尔返回值，Windows 上同一补丁渲染完全正常）。
+Linux 版运行在 Mono（非 Windows .NET Framework）。**主界面“显示不全/截断”的根因是停靠后端不同，不是分辨率、字体或权限。**
 
-**表现**：DockPanel 停靠窗格框架/标题条/分隔条尺寸正确，但窗格内部 `Dock=Fill` 自绘大画布（Trace View 时间线、CPU Load 图表）卡在左上角最小尺寸、未随父容器重算，主体大片空白（DockPanel 背景色 `#8E9BBD`）。
+**现象**：DockPanel 框架/标题条尺寸正确，但 Trace View、CPU Load、Signal Plot 等内容停在设计尺寸（约 197×77），面板大面积空白。
 
-**根因**：Mono WinForms + WeifenLuo DockPanel Suite 下，`DockContent` 内部自绘控件的 `ClientSize`/裁剪区域未随面板扩大；实测 `OnResize`/`SizeChanged` 等尺寸事件在 Mono 下根本不派发，控件尺寸停滞。这是 Mono 运行时局限，非缺字体/分辨率/破解所致。
+**两套停靠实现**（反编译 `Tracealyzer.Application.dll`）：
 
-**已做的环境改善**（不解决核心缺陷）：
-- 安装缺失的 GTK2（`libgtk2.0-0t64`），消除 `Gtk not found` 回退配色。
-- fontconfig 将 `Segoe UI`/`Microsoft Sans Serif` 映射到 `Liberation Sans`，消除文字硬切截断。
-
-**排查结论（实测多种 IL 补丁均无效）**：尝试过 ①关闭 DPS 高 DPI / 各 DockPanel 补丁开关（`DPS_EnableHighDpi` 等，截图仅标签抗锯齿变化）；②在 `DockPane.SetContentBounds` 设置 `Form.Bounds` 后追加 `Form.PerformLayout()`（含递归遍历子控件）；③显式对 `Dock=Fill` 子控件设 `Bounds = 父.ClientRectangle`。前两者截图**逐字节不变**（Mono 的 `PerformLayout` 不向 SplitContainer / TableLayoutPanel 子级传播）；第三者会刷掉部分 UI。应用自带的 "layout reset timer"（`by.Size` ±1px 抖动）同样救不回。属 Mono WinForms 根性缺陷，IL 层无法根治。
-
-### 7.3 用 Wine + 真 .NET Framework 4.8 修复渲染
-
-既然 Mono 版自绘控件布局无解，改用 **Wine 运行 Windows 版**（与 Linux 版是同一套 .NET 程序集），配微软真 .NET Framework 4.8 —— 渲染与 Windows 完全一致，彻底解决「显示不全」。
-
-#### 7.3.1 环境（Ubuntu 26.04 实测）
-
-新版 Wine（10.x）为 **new wow64 模式，不支持 `WINEARCH=win32`**（无 `wine32` 可执行文件），只能用 win64 前缀；PE32/AnyCPU 的 Tracealyzer 会经 WoW64 以 32 位运行。
-
-```bash
-sudo apt-get install -y wine64 winetricks cabextract winbind
-# 关键：wineserver 不在 /usr/bin，winetricks 需要它
-export PATH="/usr/lib/x86_64-linux-gnu/wine:$PATH"
-export WINEPREFIX=$HOME/.wine-tz64 WINEDEBUG=-all
-export DISPLAY=:0                 # wineboot/winetricks 需要 X 显示（可用 Xvfb）
-wineboot --init                   # 初始化 win64 前缀
-winetricks -q dotnet48            # 安装 .NET 4.8；成功标志：注册表 Release >= 528040
-```
-
-#### 7.3.2 部署与首启绕过
-
-把脱壳+许可补丁的 **Windows 版**程序集（`Tracealyzer.exe`、`Tracealyzer.Application.dll` 等，与 6.1 相同）放到 `~/tool/percepio/tracealyzer-win`。首次运行时还有两道非许可弹窗需要绕过：
-
-```bash
-APP=$HOME/tool/percepio/tracealyzer-win
-CFG=$WINEPREFIX/drive_c/users/$USER/AppData/Roaming/"Tracealyzer Data"
-mkdir -p "$CFG"
-# EULA：应用逐行比对 content/EULA.txt 与该文件
-cp "$APP/content/EULA.txt" "$CFG/ThisEULAHasBeenAccepted.txt"
-# 欢迎页/匿名统计：写入 globalSettings.xml（ShowWelcomeScreenOnStartup=false、SendAnonymousFeedback=false）
-```
-
-#### 7.3.3 Wine 内存怪癖补丁（重要）
-
-Wine 下可用内存查询返回 **0 B**，导致每次加载 trace 都弹 `Trace Size Warning — there is currently 0 B available. Continue loading?` 模态框。其判定为 `available >= estimated + 100 MB` 则跳过。补丁 `GEventArgs42.method_10()`（可用内存 getter）恒返回 16 GiB 即可：
-
-```csharp
-// Mono.Cecil：定位 Tracealyzer.Application.dll → 类型 GEventArgs42 → 无参 Int64 方法 method_10
-ldc.i8 17179869184; ret
-```
-
-> 该方法仅用于此警告与内存估算显示，改小不影响加载逻辑。
-
-#### 7.3.4 启动
-
-```bash
-cd ~/tool/percepio/tracealyzer-win
-wine Tracealyzer.exe FreeRTOS/demo_freertos.psf
-```
-
-随部署提供 `run-wine.sh`：自动设置 `WINEPREFIX`/`DISPLAY`、补齐 EULA 与首启配置、`exec wine Tracealyzer.exe "$@"`。
-
-#### 7.3.5 验证（Xvfb 1920×1080，截图逐像素统计）
-
-| 目标 | 事件数 | 结果 |
+| 实现 | 类型 | 日志 |
 |---|---|---|
-| FreeRTOS | 1396012 | 面板内容铺满 93–98%，纵向时间轴 0→90 ms、7 任务列头、CPU 迷你条，CPU 堆叠柱状图覆盖 100% 图表宽 |
-| Zephyr | 334668 | 面板铺满，7 条彩色泳道 + 时间轴 500–600 ms，CPU 柱状图完整 |
-| BareMetal | 1155 | 面板铺满，**事件级注释气泡**（`xTaskCreate(...)`、`Gun state TRANSITION TO ...`）+ 曲线正常 |
+| DPS（WeifenLuo DockPanel Suite） | `GClass550` + `DPSViewContainer` | `Using DPS docking` |
+| Simple（Percepio 自带） | `Class1257` + `SimpleDockPanel` / `SimpleViewContainer` | `Using Simple docking` |
 
-对照 Mono 版：所有面板内容外接框 **100%×100%**（不再是左上角小矩形），无黑块/乱码/错位。→ **「显示不全」已彻底修复。**
-
-#### 7.3.6 代价与探针限制
-
-- 需 wine + .NET 4.8（约 1 GB）与 win64 前缀；GUI 需 X（Xvfb/VNC/远程桌面）。
-- **硬件探针直连不可用**：Wine 不加载 Windows 内核 USB 驱动，J-Link RTT（依赖 `JLinkARM.dll`+USB 驱动）无法直连。实时抓取建议：
-  - 用**原生 Linux 版**（`libjlinkarm.so` 直连 USB J-Link，但其 GUI 有 7.2 的缺陷）；
-  - 或探针跑 Linux 原生 **GDB server**（J-Link→`JLinkGDBServer`、CMSIS-DAP→`OpenOCD`/`pyOCD`），Wine 版经 **GDB(TCP)** 连接 —— 兼顾 GUI 与探针；
-  - 目标板支持 TCP/UDP 推流时，Wine 版可直接接收，无需探针。
-
-> 小瑕疵（不影响结论）：图表 X 轴最右刻度被绘图框裁成 `10.`；Zephyr demo 无 User Event 通道故 Signal Plot 为空。
-
-### 7.4 原生 Linux 版 Live Stream 闪退（Mono 布局除零）
-
-原生版在 J-Link RTT 已连接（日志 `[Stream] Connected`、`LiveConnected`）后点击 `Start Session` 会直接闪退，日志为：
-
-```
-Unhandled Error in application: System.DivideByZeroException: Attempted to divide by zero.
-  at ViewBase.ViewBase_Resize (...)
-  at FilterTool.OnResize (...)
-```
-
-崩溃前有 `[Live Stream] View shrunk too much ... {Width=2, Height=0}`。源码 `ViewBase_Resize` 中：
+`GClass118.method_121()` 读取 `globalSettings.xml` 的 `Docking.UseSimpleDocking`：
 
 ```csharp
-size = base.Size;
-...
-if (this.size_2.Width / size.Width <= 1) { ... }
-if (this.size_2.Height / size.Height <= 1) { ... }   // size.Height == 0 -> 除零
+if (GClass120.smethod_62())          // Mono 运行时
+    return v == null || v.Get<bool>("Docking.UseSimpleDocking", true);   // 默认 true
+return v != null && v.Get<bool>("Docking.UseSimpleDocking", false);       // Windows 默认 false
 ```
 
-Mono 的 DockPanel 布局把视图压到 0 高度，触发除零；与 J-Link/许可无关。
+`GClass120.smethod_62()` 就是 `Type.GetType("Mono.Runtime") != null`。因此：
 
-**修复（1 字节原地补丁）**：把 `ViewBase_Resize` 方法体第一条 IL 指令（`ldc.i4 1214251013`，文件偏移 `0x4EA30`）改成 `ret`（`0x2A`），使 `ViewBase_Resize` 直接返回，不再执行 “View shrunk too much” 的恢复逻辑：
+- 24.04 全新配置没有该键 → Mono 默认 `true` → 正常；
+- 26.04 的 `globalSettings.xml` 来自 Windows/旧环境，键值为 `false` → 走 DPS → Mono 下内容不重排 → 截断；
+- 勾选 **Settings → GUI Settings → Use Simple Docking Mode**（tooltip 原文 "Simple Docking works a lot better for Linux"）后，日志变为 `Using Simple docking`，1920×1080 下 Trace View/CPU/Signal/Filter 全部铺满。
 
-```python
-data = bytearray(open("Tracealyzer.Application.dll", "rb").read())
-off = data.find(bytes.fromhex("2005006048FE0E0300"))  # 唯一的 ViewBase_Resize IL 开头
-assert off >= 0 and data[off] == 0x20
-data[off] = 0x2A  # ret
-open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
-# 再用 patch_elf.py 覆盖 ELF 内嵌程序集
-```
+**验证**（Ubuntu 26.04，1920×1080，普通用户）：
 
-> 不要用 Mono.Cecil 重写整个程序集：Cecil 会改变 MVID/元数据，原生版内置的文档生成器会卡在 `Adding feature 'CoreFeatures.Streaming'`；1 字节原地补丁保留原元数据，日志仍是 `Same build as last time, not re-generating documentation`。
+| trace | 事件数 | 结果 |
+|---|---|---|
+| FreeRTOS demo | 1,396,012 | 完整 |
+| Zephyr（58 KB 实采） | 7,840 | 完整，含事件注释 |
+| BareMetal demo | 1,155 | 完整 |
 
-**验证**（原生版 + J-Link RTT + Xvfb）：`[Stream] Connected` → `LiveConnected` → `Session started`；10 秒累计 91.8 KB / 6368 events / 606 events/s，CPU Load 曲线正常；日志 `DivideByZero` 次数为 0。仍会有一条非致命的 `WARNING: Problem changing contents: NullReferenceException`（来自 Mono/DPS 停靠布局），不影响采集。
+> 之前怀疑的分辨率（2558 vs 1920）、字体（Liberation/Noto/Cantarell）、`/hostdrive` 权限、IL 布局补丁均非根因；同一配置下仅切换停靠模式即可复现/消除。
 
-> 该补丁只消除闪退，不修复 Mono 的“显示不全”；需要正常 GUI 时仍建议 Wine/Windows。
+### 7.3 Live Stream 除零闪退只在 DPS 模式下出现
 
-### 7.5 原生 Linux“显示不全”的真正根因：屏幕宽度
+DPS 停靠时，`FilterTool`/`Live Stream` 在 `LiveConnected` 瞬间会被压成 `{Width=2, Height=0}`，`ViewBase_Resize` 中的 `height / size.Height` 触发 `System.DivideByZeroException`。
 
-同一个 patched ELF（`a4827587...`，Mono 6.13）在 **Ubuntu 24.04 + 2558×1278** 上显示正常，在 **Ubuntu 26.04 + 1920×1080** 上显示不全（各 dock 面板内容停在左上角 ~197×77，其余大面积空底）。
-
-**实测对比**（26.04，同一份 58 KB 的 Zephyr PSF）：
-
-| 显示尺寸 | 结果 |
-|---|---|
-| 1920×1080 | 截断：Trace View 只有图例条、CPU 图只有 Y 轴小块、Signal Plot 只有缩放按钮 |
-| 2558×1278 | **完整**：Trace View 出现 Actor/Event Field 与 `Actor Ready: ...` 注释、CPU 柱状图铺满、Signal Plot 面板完整 |
-| 2558×1278 + FreeRTOS demo | **完整**：CPU 柱状图、任务泳道全部铺满 |
-
-**根因**：该版本的 Mono/WinForms 布局需要足够宽的窗口；1920 宽时 dock 内容保持设计尺寸（~197×77），2558 宽时才会铺满。与字体（`fc-match` 为 Liberation 还是 Noto/Cantarell）、`/hostdrive` 权限、`MONO_CFG_DIR`、项目 layout、窗口管理器均无关；这些都逐一排除过，只有分辨率改变有效。
-
-**修复**：
-
-2. **把显示分辨率设为 2558×1278**：
-   - 24.04 的 `Virtual-1` 就是 2558×1278。
-   - 26.04 当前通过 **GNOME Remote Desktop（RDP，3389）** 访问；在 RDP 客户端把分辨率设为 **2558×1278**（Windows `mstsc` → 显示 → 自定义，或 `.rdp` 文件里 `desktopwidth:i:2558` / `desktopheight:i:1278`），重连后 headless 的 `Meta-0` 会变成 2558，app 即完整。
-   - 26.04 guest 里 `xrandr` 看到的 `Meta-0` 默认只有 1920，通常不能新增 2558 模式；不要用 VNC，改 RDP 客户端分辨率或 VM/显示器设置。
-   - 如果只能 1920×1080，原生版会截断；这是该版本的硬限制（同一 ELF 在 2558 下完整）。
-
-   用户明确不要 VNC，因此 **x11vnc/相关脚本已移除**，只保留 RDP。
-
-3. **首次切到 2558 时删掉旧的 `autosave*.tz.layout`**：如果之前在 1920 或实验补丁下保存过布局，可能保存成“空/小布局”；删除后让 app 在 2558 下生成新默认布局。
-
-4. `launch-tz.sh` 不再设置 `MONO_CFG_DIR=~/.mono`/`MONO_REGISTRY_PATH`（`/hostdrive/Build/mono` 已改为用户可写），避免空 Mono 配置；J-Link 库路径保留 `/opt/SEGGER/JLink`。
-
-5. `ViewBase_Resize` 的 1 字节 `ret` 补丁保留，解决 Live Stream 除零闪退；在 2558 下实测 `[Stream] Connected → LiveConnected` 不再崩溃。若 target 没有在推流，Live Stream 可能显示 `0 B/0 events`，需要 Reset/Run 目标或检查 `START_FROM_HOST`。
-
-> 中间实验过“把两处 `div` 改成直接 `bgt`”的补丁；它避免了除零，但在 1920 下会把视图恢复成空布局，已放弃，保留 `ret` 方案。
+切到 **Simple docking** 后同一操作路径不再出现 0 高度：实测 `[Stream] Connected` → `LiveConnected` → `Session started`，日志 `DivideByZero` 次数为 0（`View shrunk too much` 仍会打印，但尺寸非 0）。因此**不需要**再对 `ViewBase_Resize` 做 IL 补丁；最终交付的 ELF 只包含许可补丁。
 
 ## 8. 经验总结
 
@@ -356,12 +251,9 @@ open("tz_crash_patch/Tracealyzer.Application.dll", "wb").write(data)
 - 用 Mono.Cecil 写程序集报 `Failed to resolve assembly` 时，需在 `ReaderParameters` 挂 `DefaultAssemblyResolver` 并 `AddSearchDirectory` 指向依赖目录。
 - 用 Mono.Cecil 注入 IL 引用外部方法时，**勿用 .NET 反射获取 `MethodInfo`**（会绑定到宿主运行时如 `System.Private.CoreLib`，导致目标 .NET Framework 程序集加载失败）；应手工构造指向目标框架（mscorlib 4.0）的 `MethodReference`。
 - `ILProcessor.InsertBefore(target, x)` 把 x 插到 target 紧邻之前，连续插入应**正序**遍历指令列表（逆序会颠倒指令顺序）。
-- Wine 10（Ubuntu 26.04）为 new wow64 模式：**不支持 `WINEARCH=win32`**，只有 win64 前缀；PE32/AnyCPU 程序经 WoW64 以 32 位跑。
-- Debian/Ubuntu 的 wine 把 `wineserver` 放在 `/usr/lib/x86_64-linux-gnu/wine/`（不在 PATH），`winetricks` 会报 `wineserver not found`，需把该目录加入 `PATH`。
-- Wine 查询可用内存返回 0，触发应用「Trace Size Warning（0 B available）」模态框；补丁可用内存 getter（`GEventArgs42.method_10()`）恒返大值即可跳过。
 - 首次运行除许可外还有 EULA / 欢迎页 / 匿名统计对话框：EULA 由 `content/EULA.txt` 复制为 `ThisEULAHasBeenAccepted.txt` 越过；欢迎页/统计由 `globalSettings.xml`（`ShowWelcomeScreenOnStartup=false`、`SendAnonymousFeedback=false`）越过。
-- Mono 下 `ViewBase_Resize` 在视图高度被压成 0 时会 `DivideByZeroException`（`LiveConnected` 时闪退）；用 1 字节 `ret` 原地补丁最稳，Cecil 全量重写为保持元数据不变反而会让内置文档生成器卡住。
-- 原生 Mono 版“显示不全”的根因是**窗口宽度不足**：同一个 ELF 在 2558×1278 下完整、1920×1080 下截断；先检查分辨率/窗口宽度，不要先改字体、权限或布局。
+- Mono 下 `ViewBase_Resize` 在视图高度被压成 0 时会 `DivideByZeroException`；该 0 高度来自 DPS 停靠，切到 Simple Docking 即消失，无需二进制补丁。
+- Linux/Mono 版界面截断先查 `Docking.UseSimpleDocking`（`globalSettings.xml`，Mono 默认 true，Windows 迁移配置可能为 false），不要先怀疑分辨率、字体或权限。
 
 ## 9. 备注
 
